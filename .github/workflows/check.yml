@@ -1,7 +1,9 @@
 name: Перевірка графіка
 
-# Кожен запуск ~55 хв перевіряє графік щохвилини, а наприкінці сам запускає
-# наступний. Cron — запасний варіант, якщо ланцюжок колись обірветься.
+# Кожен запуск ~55 хв перевіряє графік щохвилини. Наступний запуск ставиться
+# в чергу ОДРАЗУ на старті (чекає, поки цей завершиться) і ще раз перевіряється
+# наприкінці. Так ланцюжок не рветься, навіть якщо GitHub «загубить» запуск.
+# Cron — додаткова страховка.
 on:
   schedule:
     - cron: "*/15 * * * *"
@@ -20,6 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
+      - name: Наступний цикл у чергу + прибирання застряглих
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Запуски, що висять у черзі понад 30 хв без старту, — збій GitHub, прибираємо.
+          cutoff=$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh run list -R "$GITHUB_REPOSITORY" -w check.yml -s queued --json databaseId,createdAt \
+            -q ".[] | select(.createdAt < \"$cutoff\") | .databaseId" |
+            while read id; do gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true; done
+          gh workflow run check.yml -R "$GITHUB_REPOSITORY" --ref main
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -40,14 +53,13 @@ jobs:
           PUSH_STATE: "1"
         run: python bot.py
 
-      - name: Запуск наступного циклу
+      - name: Перевірка, що наступний цикл у черзі
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Якщо в черзі вже чекає запуск (від cron), новий не створюємо.
-          q=$(gh run list -R "$GITHUB_REPOSITORY" -w check.yml -s queued --json databaseId -q 'length')
           p=$(gh run list -R "$GITHUB_REPOSITORY" -w check.yml -s pending --json databaseId -q 'length')
-          if [ "$q" = "0" ] && [ "$p" = "0" ]; then
+          if [ "$p" = "0" ]; then
+            echo "Наступного запуску в черзі немає — створюю"
             gh workflow run check.yml -R "$GITHUB_REPOSITORY" --ref main
           fi
